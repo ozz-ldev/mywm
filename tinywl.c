@@ -16,6 +16,7 @@
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
 #include <wlr/render/allocator.h>
+#include <wlr/render/swapchain.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_compositor.h>
@@ -26,6 +27,9 @@
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_pointer.h>
 #include <wlr/types/wlr_scene.h>
+#include <wlr/render/wlr_renderer.h>
+#include <wlr/render/allocator.h>
+#include <wlr/render/swapchain.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_xcursor_manager.h>
@@ -68,6 +72,25 @@ struct tinywl_server {
 	struct wlr_scene_rect *hud_border;
 	struct wlr_scene_rect *hud_bg;
 	struct wlr_scene_buffer *hud_buf;
+	bool rio_menu_open;
+	double rio_menu_x, rio_menu_y;
+	int rio_menu_sel;
+	int rio_action;
+	struct wlr_scene_rect *rio_border;
+	struct wlr_scene_rect *rio_bg;
+	struct wlr_scene_buffer *rio_buf;
+	struct wlr_scene_rect *toast_border;
+	struct wlr_scene_rect *toast_bg;
+	struct wlr_scene_buffer *toast_buf;
+	int toast_ttl;
+	char toast_text[256];
+	double bm_x[4], bm_y[4];
+	float bm_z[4];
+	bool bm_set[4];
+	bool radar_open;
+	struct wlr_scene_rect *radar_border;
+	struct wlr_scene_rect *radar_bg;
+	struct wlr_scene_buffer *radar_buf;
 	struct wlr_scene_output_layout *scene_layout;
 
 	struct wlr_xdg_shell *xdg_shell;
@@ -121,6 +144,9 @@ struct tinywl_toplevel {
 	time_t created_at;
 	int anim_step;
 	int target_y;
+	bool hidden;
+	bool maximized;
+	struct wlr_box saved_box;
 	struct wl_listener map;
 	struct wl_listener unmap;
 	struct wl_listener commit;
@@ -208,6 +234,204 @@ static void update_decor(struct tinywl_toplevel *t) {
  wlr_scene_node_set_position(&t->title_buf->node, gx, gy - 21);
 }
 
+
+
+static void show_toast(struct tinywl_server *server, const char *msg) {
+ if (!server->toast_buf) return;
+ snprintf(server->toast_text, sizeof(server->toast_text), "%s", msg);
+ server->toast_ttl = 180;
+ int tw = 260, th = 26;
+
+ cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, tw - 2, th - 2);
+ cairo_t *cr = cairo_create(surf);
+ PangoLayout *l = pango_cairo_create_layout(cr);
+ PangoFontDescription *d = pango_font_description_from_string("Terminus 11");
+ pango_layout_set_font_description(l, d); pango_font_description_free(d);
+ cairo_set_source_rgb(cr, 0.07, 0.07, 0.07);
+ pango_layout_set_text(l, server->toast_text, -1);
+ cairo_move_to(cr, 10, 5);
+ pango_cairo_show_layout(cr, l);
+ g_object_unref(l); cairo_destroy(cr); cairo_surface_flush(surf);
+
+ struct cairo_wlr_buffer *cb = calloc(1, sizeof(*cb));
+ cb->surface = surf; cb->data = cairo_image_surface_get_data(surf); cb->stride = cairo_image_surface_get_stride(surf);
+ wlr_buffer_init(&cb->base, &cairo_impl, tw - 2, th - 2);
+ wlr_scene_buffer_set_buffer(server->toast_buf, &cb->base);
+ wlr_buffer_drop(&cb->base);
+
+ struct tinywl_output *out;
+ wl_list_for_each(out, &server->outputs, link) {
+  struct wlr_box box;
+  wlr_output_layout_get_box(server->output_layout, out->wlr_output, &box);
+  if (box.width > 0) {
+   wlr_scene_node_set_position(&server->toast_border->node, box.width - tw - 12, 12);
+   wlr_scene_node_set_position(&server->toast_bg->node, box.width - tw - 11, 13);
+   wlr_scene_node_set_position(&server->toast_buf->node, box.width - tw - 11, 13);
+  }
+  break;
+ }
+ wlr_scene_node_set_enabled(&server->toast_border->node, true);
+ wlr_scene_node_set_enabled(&server->toast_bg->node, true);
+ wlr_scene_node_set_enabled(&server->toast_buf->node, true);
+ wlr_scene_node_raise_to_top(&server->toast_border->node);
+ wlr_scene_node_raise_to_top(&server->toast_bg->node);
+ wlr_scene_node_raise_to_top(&server->toast_buf->node);
+}
+
+static struct tinywl_server *g_server;
+static void handle_sigusr2(int sig) {
+ if (!g_server) return;
+ FILE *fp = fopen("/tmp/mywm_notify", "r");
+ if (fp) {
+  char buf[256] = {0};
+  if (fgets(buf, sizeof(buf), fp)) show_toast(g_server, buf);
+  fclose(fp);
+ }
+}
+
+
+static void draw_radar(struct tinywl_server *server) {
+ if (!server->radar_open) {
+  wlr_scene_node_set_enabled(&server->radar_border->node, false);
+  wlr_scene_node_set_enabled(&server->radar_bg->node, false);
+  wlr_scene_node_set_enabled(&server->radar_buf->node, false);
+  return;
+ }
+ int rw = 360, rh = 240;
+ int scr_w = 1920, scr_h = 1080;
+ struct tinywl_output *out;
+ wl_list_for_each(out, &server->outputs, link) {
+  struct wlr_box box;
+  wlr_output_layout_get_box(server->output_layout, out->wlr_output, &box);
+  if (box.width > 0) { scr_w = box.width; scr_h = box.height; }
+  break;
+ }
+ int rx = (scr_w - rw) / 2;
+ int ry = (scr_h - rh) / 2;
+
+ wlr_scene_node_set_position(&server->radar_border->node, rx, ry);
+ wlr_scene_rect_set_size(server->radar_border, rw, rh);
+ wlr_scene_node_set_position(&server->radar_bg->node, rx + 1, ry + 1);
+ wlr_scene_rect_set_size(server->radar_bg, rw - 2, rh - 2);
+ wlr_scene_node_set_position(&server->radar_buf->node, rx + 1, ry + 1);
+
+ wlr_scene_node_set_enabled(&server->radar_border->node, true);
+ wlr_scene_node_set_enabled(&server->radar_bg->node, true);
+ wlr_scene_node_set_enabled(&server->radar_buf->node, true);
+ wlr_scene_node_raise_to_top(&server->radar_border->node);
+ wlr_scene_node_raise_to_top(&server->radar_bg->node);
+ wlr_scene_node_raise_to_top(&server->radar_buf->node);
+
+ cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, rw - 2, rh - 2);
+ cairo_t *cr = cairo_create(surf);
+ float sc = 0.045f;
+ int cx = (rw - 2) / 2;
+ int cy = (rh - 2) / 2;
+
+ cairo_set_source_rgb(cr, 0.72, 0.71, 0.69);
+ cairo_set_line_width(cr, 1.0);
+ cairo_move_to(cr, cx, 0); cairo_line_to(cr, cx, rh - 2);
+ cairo_move_to(cr, 0, cy); cairo_line_to(cr, rw - 2, cy);
+ cairo_stroke(cr);
+
+ cairo_set_source_rgb(cr, 0.07, 0.07, 0.07);
+ cairo_rectangle(cr, cx - server->canvas_x * sc, cy - server->canvas_y * sc, scr_w * sc, scr_h * sc);
+ cairo_stroke(cr);
+
+ struct tinywl_toplevel *t;
+ wl_list_for_each(t, &server->toplevels, link) {
+  if (t->hidden) continue;
+  double wx = (t->scene_tree->node.x - server->canvas_x) * sc + cx;
+  double wy = (t->scene_tree->node.y - server->canvas_y) * sc + cy;
+  double ww = t->xdg_toplevel->base->surface->current.width * sc;
+  double wh = t->xdg_toplevel->base->surface->current.height * sc;
+  if (ww < 6) ww = 6;
+  if (wh < 4) wh = 4;
+  cairo_set_source_rgb(cr, 0.863, 0.855, 0.835);
+  cairo_rectangle(cr, wx, wy, ww, wh);
+  cairo_fill_preserve(cr);
+  cairo_set_source_rgb(cr, 0.07, 0.07, 0.07);
+  cairo_stroke(cr);
+ }
+
+ cairo_destroy(cr); cairo_surface_flush(surf);
+ struct cairo_wlr_buffer *cb = calloc(1, sizeof(*cb));
+ cb->surface = surf; cb->data = cairo_image_surface_get_data(surf); cb->stride = cairo_image_surface_get_stride(surf);
+ wlr_buffer_init(&cb->base, &cairo_impl, rw - 2, rh - 2);
+ wlr_scene_buffer_set_buffer(server->radar_buf, &cb->base);
+ wlr_buffer_drop(&cb->base);
+}
+
+static void draw_rio_menu(struct tinywl_server *server) {
+ if (!server->rio_menu_open) {
+  wlr_scene_node_set_enabled(&server->rio_border->node, false);
+  wlr_scene_node_set_enabled(&server->rio_bg->node, false);
+  wlr_scene_node_set_enabled(&server->rio_buf->node, false);
+  return;
+ }
+ const char *base_items[5] = {"New", "Move", "Resize", "Delete", "Hide"};
+ const char *labels[32];
+ int count = 0;
+ for (int i = 0; i < 5; i++) labels[count++] = base_items[i];
+
+ struct tinywl_toplevel *t;
+ wl_list_for_each(t, &server->toplevels, link) {
+  if (t->hidden && count < 32) {
+   labels[count++] = t->xdg_toplevel->app_id ? t->xdg_toplevel->app_id : "hidden";
+  }
+ }
+
+ int mw = 130;
+ int row_h = 22;
+ int mh = count * row_h + 4;
+
+ wlr_scene_node_set_position(&server->rio_border->node, (int)server->rio_menu_x, (int)server->rio_menu_y);
+ wlr_scene_rect_set_size(server->rio_border, mw, mh);
+ wlr_scene_node_set_position(&server->rio_bg->node, (int)server->rio_menu_x + 1, (int)server->rio_menu_y + 1);
+ wlr_scene_rect_set_size(server->rio_bg, mw - 2, mh - 2);
+ wlr_scene_node_set_position(&server->rio_buf->node, (int)server->rio_menu_x + 1, (int)server->rio_menu_y + 1);
+
+ wlr_scene_node_set_enabled(&server->rio_border->node, true);
+ wlr_scene_node_set_enabled(&server->rio_bg->node, true);
+ wlr_scene_node_set_enabled(&server->rio_buf->node, true);
+ wlr_scene_node_raise_to_top(&server->rio_border->node);
+ wlr_scene_node_raise_to_top(&server->rio_bg->node);
+ wlr_scene_node_raise_to_top(&server->rio_buf->node);
+
+ cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, mw - 2, mh - 2);
+ cairo_t *cr = cairo_create(surf);
+ PangoLayout *l = pango_cairo_create_layout(cr);
+ PangoFontDescription *d = pango_font_description_from_string("Terminus 11");
+ pango_layout_set_font_description(l, d); pango_font_description_free(d);
+
+ for (int i = 0; i < count; i++) {
+  int ry = 2 + i * row_h;
+  if (i == 5) {
+   cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+   cairo_rectangle(cr, 2, ry - 1, mw - 6, 1);
+   cairo_fill(cr);
+  }
+  if (i == server->rio_menu_sel) {
+   cairo_set_source_rgb(cr, 0.07, 0.07, 0.07);
+   cairo_rectangle(cr, 1, ry, mw - 4, row_h);
+   cairo_fill(cr);
+   cairo_set_source_rgb(cr, 0.91, 0.902, 0.882);
+  } else {
+   cairo_set_source_rgb(cr, 0.07, 0.07, 0.07);
+  }
+  pango_layout_set_text(l, labels[i], -1);
+  cairo_move_to(cr, 10, ry + 3);
+  pango_cairo_show_layout(cr, l);
+ }
+
+ g_object_unref(l); cairo_destroy(cr); cairo_surface_flush(surf);
+ struct cairo_wlr_buffer *cb = calloc(1, sizeof(*cb));
+ cb->surface = surf; cb->data = cairo_image_surface_get_data(surf); cb->stride = cairo_image_surface_get_stride(surf);
+ wlr_buffer_init(&cb->base, &cairo_impl, mw - 2, mh - 2);
+ wlr_scene_buffer_set_buffer(server->rio_buf, &cb->base);
+ wlr_buffer_drop(&cb->base);
+}
+
 static void update_hud(struct tinywl_server *server) {
  if (!server->hud_buf) return;
  int hw = 210, hh = 22;
@@ -256,7 +480,15 @@ static int anim_timer_cb(void *data) {
    wlr_scene_node_set_position(&t->scene_tree->node, t->scene_tree->node.x, t->target_y + off);
   }
  }
- update_hud(server);
+ if (server->toast_ttl > 0) {
+		server->toast_ttl--;
+		if (server->toast_ttl == 0) {
+			wlr_scene_node_set_enabled(&server->toast_border->node, false);
+			wlr_scene_node_set_enabled(&server->toast_bg->node, false);
+			wlr_scene_node_set_enabled(&server->toast_buf->node, false);
+		}
+	}
+	update_hud(server);
  wl_event_source_timer_update(server->anim_timer, 16);
  return 0;
 }
@@ -318,6 +550,51 @@ static void handle_sigusr1(int sig) {
   char buf[256] = {0};
   if (fgets(buf, sizeof(buf), fp)) start_sweep(g_server, buf);
   fclose(fp);
+ }
+}
+
+
+static void take_native_screenshot(struct tinywl_server *server) {
+ struct tinywl_output *out;
+ wl_list_for_each(out, &server->outputs, link) {
+  int w = out->wlr_output->width;
+  int h = out->wlr_output->height;
+  if (w <= 0 || h <= 0) continue;
+
+  size_t stride = w * 4;
+  void *data = malloc(stride * h);
+  if (!data) continue;
+
+  struct wlr_texture *tex = NULL;
+  if (out->wlr_output->swapchain && out->wlr_output->swapchain->allocator) {
+   struct wlr_buffer *front = wlr_swapchain_acquire(out->wlr_output->swapchain);
+   if (front) {
+    tex = wlr_texture_from_buffer(server->renderer, front);
+    wlr_buffer_unlock(front);
+   }
+  }
+
+  if (tex) {
+   struct wlr_texture_read_pixels_options opts = {
+    .data = data,
+    .format = DRM_FORMAT_ARGB8888,
+    .stride = stride,
+   };
+   if (wlr_texture_read_pixels(tex, &opts)) {
+    cairo_surface_t *surf = cairo_image_surface_create_for_data(data, CAIRO_FORMAT_ARGB32, w, h, stride);
+    cairo_surface_write_to_png(surf, "/tmp/myshot.png");
+    cairo_surface_destroy(surf);
+    if (fork() == 0) {
+     execl("/bin/sh", "/bin/sh", "-c",
+      "cp /tmp/myshot.png ~/Pictures/shot_$(date +%Y-%m-%d_%H-%M-%S).png && wl-copy < /tmp/myshot.png && mynotify 'Screenshot saved'",
+      (void *)NULL);
+     exit(1);
+    }
+   }
+   wlr_texture_destroy(tex);
+  }
+  free(data);
+  break;
  }
 }
 
@@ -395,7 +672,7 @@ static bool handle_keybinding(struct tinywl_server *server, xkb_keysym_t sym) {
 		wl_display_terminate(server->wl_display);
 		break;
 	case XKB_KEY_Return:
-		start_sweep(server, "foot");
+		start_sweep(server, "myterm");
 		break;
 	case XKB_KEY_d:
 	case XKB_KEY_D:
@@ -416,16 +693,22 @@ static bool handle_keybinding(struct tinywl_server *server, xkb_keysym_t sym) {
 	case XKB_KEY_S:
 	case XKB_KEY_Cyrillic_yeru:
 	case XKB_KEY_Cyrillic_YERU:
-		if (fork()==0) execl("/bin/sh","/bin/sh","-c","/usr/local/bin/shot area",(void*)NULL);
+		take_native_screenshot(server);
 		break;
 	case XKB_KEY_Print:
-		if (fork()==0) execl("/bin/sh","/bin/sh","-c","/usr/local/bin/shot full",(void*)NULL);
+		take_native_screenshot(server);
 		break;
 	case XKB_KEY_b:
 	case XKB_KEY_B:
 	case XKB_KEY_Cyrillic_i:
 	case XKB_KEY_Cyrillic_I:
 		start_sweep(server, "mybrowser");
+		break;
+	case XKB_KEY_p:
+	case XKB_KEY_P:
+	case XKB_KEY_Cyrillic_ze:
+	case XKB_KEY_Cyrillic_ZE:
+		if (fork() == 0) { execl("/bin/sh", "/bin/sh", "-c", "/usr/local/bin/myplumber", (void *)NULL); exit(1); }
 		break;
 	case XKB_KEY_0: {
 		struct tinywl_toplevel *zt;
@@ -436,6 +719,44 @@ static bool handle_keybinding(struct tinywl_server *server, xkb_keysym_t sym) {
 		}
 		server->canvas_x = 0; server->canvas_y = 0; server->zoom = 1.0f;
 		apply_zoom(server);
+		break;
+	}
+	case XKB_KEY_m:
+	case XKB_KEY_M:
+	case XKB_KEY_Cyrillic_softsign:
+	case XKB_KEY_Cyrillic_SOFTSIGN:
+		server->radar_open = !server->radar_open;
+		draw_radar(server);
+		break;
+	case XKB_KEY_1:
+	case XKB_KEY_2:
+	case XKB_KEY_3:
+	case XKB_KEY_4: {
+		int idx = sym - XKB_KEY_1;
+		struct wlr_keyboard *bkbd = wlr_seat_get_keyboard(server->seat);
+		uint32_t bmods = bkbd ? wlr_keyboard_get_modifiers(bkbd) : 0;
+		char msg[64];
+		if (bmods & WLR_MODIFIER_CTRL) {
+			server->bm_x[idx] = server->canvas_x;
+			server->bm_y[idx] = server->canvas_y;
+			server->bm_z[idx] = server->zoom;
+			server->bm_set[idx] = true;
+			snprintf(msg, sizeof(msg), "Bookmark %d saved", idx + 1);
+			show_toast(server, msg);
+		} else if (server->bm_set[idx]) {
+			int dx = (int)(server->bm_x[idx] - server->canvas_x);
+			int dy = (int)(server->bm_y[idx] - server->canvas_y);
+			struct tinywl_toplevel *bt;
+			wl_list_for_each(bt, &server->toplevels, link) {
+				wlr_scene_node_set_position(&bt->scene_tree->node, bt->scene_tree->node.x + dx, bt->scene_tree->node.y + dy);
+			}
+			server->canvas_x = server->bm_x[idx];
+			server->canvas_y = server->bm_y[idx];
+			server->zoom = server->bm_z[idx];
+			apply_zoom(server);
+			snprintf(msg, sizeof(msg), "Zone %d", idx + 1);
+			show_toast(server, msg);
+		}
 		break;
 	}
 	case XKB_KEY_F1:
@@ -738,6 +1059,20 @@ static void process_cursor_resize(struct tinywl_server *server) {
 }
 
 static void process_cursor_motion(struct tinywl_server *server, uint32_t time) {
+	if (server->rio_menu_open) {
+		int rx = (int)(server->cursor->x - server->rio_menu_x);
+		int ry = (int)(server->cursor->y - server->rio_menu_y) - 3;
+		int new_sel = -1;
+		if (rx >= 0 && rx <= 130 && ry >= 0) new_sel = ry / 22;
+		if (new_sel != server->rio_menu_sel) {
+			server->rio_menu_sel = new_sel;
+			draw_rio_menu(server);
+		}
+		return;
+	}
+	if (server->rio_action > 0) {
+		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "crosshair");
+	}
 	if (server->sweeping) {
 		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "crosshair");
 		if (server->sweep_dragging) {
@@ -850,6 +1185,123 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 	struct tinywl_server *server =
 		wl_container_of(listener, server, cursor_button);
 	struct wlr_pointer_button_event *event = data;
+	if (server->radar_open && event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+		int rw = 360, rh = 240, scr_w = 1920, scr_h = 1080;
+		struct tinywl_output *out;
+		wl_list_for_each(out, &server->outputs, link) {
+			struct wlr_box box;
+			wlr_output_layout_get_box(server->output_layout, out->wlr_output, &box);
+			if (box.width > 0) { scr_w = box.width; scr_h = box.height; }
+			break;
+		}
+		int rx = (scr_w - rw) / 2;
+		int ry = (scr_h - rh) / 2;
+		float sc = 0.045f;
+		double wx = (server->cursor->x - (rx + rw / 2)) / sc;
+		double wy = (server->cursor->y - (ry + rh / 2)) / sc;
+		double target_cx = -wx + scr_w / 2;
+		double target_cy = -wy + scr_h / 2;
+		int dx = (int)(target_cx - server->canvas_x);
+		int dy = (int)(target_cy - server->canvas_y);
+		server->canvas_x = target_cx;
+		server->canvas_y = target_cy;
+		struct tinywl_toplevel *t;
+		wl_list_for_each(t, &server->toplevels, link) {
+			wlr_scene_node_set_position(&t->scene_tree->node, t->scene_tree->node.x + dx, t->scene_tree->node.y + dy);
+		}
+		server->radar_open = false;
+		draw_radar(server);
+		return;
+	}
+	// 1. Обработка выбора пункта меню rio (при отпускании или клике)
+	if (server->rio_menu_open && event->state == WL_POINTER_BUTTON_STATE_RELEASED) {
+		int sel = server->rio_menu_sel;
+		server->rio_menu_open = false;
+		draw_rio_menu(server);
+		if (sel == 0) {
+			start_sweep(server, "myterm");
+		} else if (sel >= 1 && sel <= 4) {
+			server->rio_action = sel;
+			wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "crosshair");
+		} else if (sel >= 5) {
+			int idx = 5;
+			struct tinywl_toplevel *ht;
+			wl_list_for_each(ht, &server->toplevels, link) {
+				if (ht->hidden) {
+					if (idx == sel) {
+						ht->hidden = false;
+						wlr_scene_node_set_enabled(&ht->scene_tree->node, true);
+						focus_toplevel(ht);
+						break;
+					}
+					idx++;
+				}
+			}
+		}
+		return;
+	}
+
+	// 2. Выполнение действия rio (Move=1, Resize=2, Delete=3, Hide=4) по клику на окно
+	if (server->rio_action > 0 && event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+		int act = server->rio_action;
+		server->rio_action = 0;
+		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+		double sx, sy; struct wlr_surface *sf = NULL;
+		struct tinywl_toplevel *target_top = desktop_toplevel_at(server, server->cursor->x, server->cursor->y, &sf, &sx, &sy);
+		if (target_top != NULL && event->button == 272) {
+			focus_toplevel(target_top);
+			if (act == 1) begin_interactive(target_top, TINYWL_CURSOR_MOVE, 0);
+			if (act == 2) begin_interactive(target_top, TINYWL_CURSOR_RESIZE, WLR_EDGE_BOTTOM + WLR_EDGE_RIGHT);
+			if (act == 3) wlr_xdg_toplevel_send_close(target_top->xdg_toplevel);
+			if (act == 4) {
+				target_top->hidden = true;
+				wlr_scene_node_set_enabled(&target_top->scene_tree->node, false);
+			}
+		}
+		return;
+	}
+
+	// 3. Мышиный аккорд: если тащим окно (TINYWL_CURSOR_MOVE) и жмём ПКМ -> разворачиваем/восстанавливаем
+	if (server->cursor_mode == TINYWL_CURSOR_MOVE && event->state == WL_POINTER_BUTTON_STATE_PRESSED && event->button == 273) {
+		struct tinywl_toplevel *mt = server->grabbed_toplevel;
+		server->cursor_mode = TINYWL_CURSOR_PASSTHROUGH;
+		if (mt != NULL) {
+			if (!mt->maximized) {
+				mt->saved_box.x = mt->scene_tree->node.x;
+				mt->saved_box.y = mt->scene_tree->node.y;
+				mt->saved_box.width = mt->xdg_toplevel->base->surface->current.width;
+				mt->saved_box.height = mt->xdg_toplevel->base->surface->current.height;
+				struct tinywl_output *out;
+				wl_list_for_each(out, &server->outputs, link) {
+					struct wlr_box ob;
+					wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
+					wlr_scene_node_set_position(&mt->scene_tree->node, 1, 22);
+					wlr_xdg_toplevel_set_size(mt->xdg_toplevel, ob.width - 2, ob.height - 23);
+					break;
+				}
+				mt->maximized = true;
+			} else {
+				wlr_scene_node_set_position(&mt->scene_tree->node, mt->saved_box.x, mt->saved_box.y);
+				wlr_xdg_toplevel_set_size(mt->xdg_toplevel, mt->saved_box.width, mt->saved_box.height);
+				mt->maximized = false;
+			}
+		}
+		return;
+	}
+
+	// 4. Открытие меню rio по ПКМ на пустом рабочем столе
+	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && event->button == 273) {
+		double sx, sy; struct wlr_surface *sf = NULL;
+		struct tinywl_toplevel *under = desktop_toplevel_at(server, server->cursor->x, server->cursor->y, &sf, &sx, &sy);
+		if (under == NULL) {
+			server->rio_menu_open = true;
+			server->rio_menu_x = server->cursor->x;
+			server->rio_menu_y = server->cursor->y;
+			server->rio_menu_sel = 0;
+			draw_rio_menu(server);
+			return;
+		}
+	}
 	if (event->state == WL_POINTER_BUTTON_STATE_RELEASED) {
 		server->panning = false;
 		if (server->sweeping && server->sweep_dragging && event->button == 272) {
@@ -1572,6 +2024,25 @@ int main(int argc, char *argv[]) {
 	server.hud_border = wlr_scene_rect_create(&server.scene->tree, 210, 22, hb);
 	server.hud_bg = wlr_scene_rect_create(&server.scene->tree, 208, 20, hbg);
 	server.hud_buf = wlr_scene_buffer_create(&server.scene->tree, NULL);
+	server.rio_border = wlr_scene_rect_create(&server.scene->tree, 130, 120, hb);
+	server.rio_bg = wlr_scene_rect_create(&server.scene->tree, 128, 118, hbg);
+	server.rio_buf = wlr_scene_buffer_create(&server.scene->tree, NULL);
+	server.toast_border = wlr_scene_rect_create(&server.scene->tree, 260, 26, hb);
+	server.toast_bg = wlr_scene_rect_create(&server.scene->tree, 258, 24, hbg);
+	server.toast_buf = wlr_scene_buffer_create(&server.scene->tree, NULL);
+	wlr_scene_node_set_enabled(&server.toast_border->node, false);
+	wlr_scene_node_set_enabled(&server.toast_bg->node, false);
+	wlr_scene_node_set_enabled(&server.toast_buf->node, false);
+	server.radar_border = wlr_scene_rect_create(&server.scene->tree, 360, 240, hb);
+	server.radar_bg = wlr_scene_rect_create(&server.scene->tree, 358, 238, hbg);
+	server.radar_buf = wlr_scene_buffer_create(&server.scene->tree, NULL);
+	wlr_scene_node_set_enabled(&server.radar_border->node, false);
+	wlr_scene_node_set_enabled(&server.radar_bg->node, false);
+	wlr_scene_node_set_enabled(&server.radar_buf->node, false);
+	signal(SIGUSR2, handle_sigusr2);
+	wlr_scene_node_set_enabled(&server.rio_border->node, false);
+	wlr_scene_node_set_enabled(&server.rio_bg->node, false);
+	wlr_scene_node_set_enabled(&server.rio_buf->node, false);
 	server.anim_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server.wl_display), anim_timer_cb, &server);
 	wl_event_source_timer_update(server.anim_timer, 16);
 	server.title_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server.wl_display), timer_cb, &server);
